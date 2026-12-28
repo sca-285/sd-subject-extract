@@ -10,11 +10,15 @@ Separate a main subject from its background in **Forge-family WebUIs** using BiR
 
 The background fill is a smooth continuation of the surroundings, not generative inpainting. When the subject occupies most of the frame, the filled area may look like a soft patch. For a clean plate, use the extracted mask with an inpainting workflow.
 
+![Original, extracted subject, mask and filled background](docs/example.webp)
+
 ## Install
 
 Copy this folder into `extensions/sd-subject-extract/` and restart the WebUI. The included installer handles the required Python packages when they are missing. BiRefNet weights are downloaded from Hugging Face on first use.
 
 ## Use it
+
+<img src="docs/panel.webp" width="560" alt="The Subject Extract panel">
 
 ### After txt2img or img2img
 
