@@ -238,6 +238,57 @@ ok("no tab of its own when the panel is in PNG Info", tabs[0]() == [])
 S._PANEL["image"] = None
 ok("a tab of its own when there is no PNG Info image", len(tabs[0]()) == 1)
 
+print("\n--- BiRefNet V2")
+V2 = [n for n in X.MODELS if X.is_v2(n)]
+ok("three V2 models, the V1 names and the default unchanged",
+   len(V2) == 3 and X.DEFAULT_MODEL == "BiRefNet (general, best)" and not X.is_v2(X.DEFAULT_MODEL)
+   and len([n for n in X.MODELS if not X.is_v2(n)]) == 4)
+ok("V1 stays float16 on CUDA, CPU is float32",
+   X._dtype(X.DEFAULT_MODEL, "cuda") == torch.float16 and X._dtype(V2[0], "cpu") == torch.float32)
+real_bf16 = torch.cuda.is_bf16_supported
+torch.cuda.is_bf16_supported = lambda *a, **k: True
+v2_bf16 = X._dtype(V2[0], "cuda")
+torch.cuda.is_bf16_supported = lambda *a, **k: False
+v2_old = X._dtype(V2[0], "cuda")
+torch.cuda.is_bf16_supported = real_bf16
+ok("V2 is never float16: bfloat16 where the GPU has it, else float32",
+   v2_bf16 == torch.bfloat16 and v2_old == torch.float32)
+
+had = hasattr(torch.jit, "interface")
+saved_iface = getattr(torch.jit, "interface", None)
+if had:
+    del torch.jit.interface
+X._jit_interface_shim()
+ok("torch without jit.interface gets a no-op one (old timm imports on torch 2.16)",
+   hasattr(torch.jit, "interface") and torch.jit.interface(FakeBiRefNet) is FakeBiRefNet)
+if had:
+    torch.jit.interface = saved_iface
+else:
+    del torch.jit.interface
+
+
+class FakeBg:
+    """reForge's BackgroundRemovalModel: (B, H, W, 3) in 0..1 -> (B, H, W) mask at the same size."""
+    def encode_image(self, image):
+        self.seen = image
+        b, h, w, _ = image.shape
+        return torch.full((b, h, w), 0.75)
+
+
+fake_bg = FakeBg()
+fake_mod = types.SimpleNamespace(load=lambda path: fake_bg)
+X._native_v2_loader, real_native = (lambda: fake_mod), X._native_v2_loader
+X._comfy_file, real_file = (lambda f: "/models/background_removal/" + f), X._comfy_file
+X.unload()
+native = real_predict(wide, V2[2])   # X.predict_mask is the stand-in wrapper by now
+ok("on reForge V2 goes through its own loader, image in 0..1 at its own size",
+   type(X._model).__name__ == "_NativeV2" and tuple(fake_bg.seen.shape) == (1, 300, 700, 3)
+   and float(fake_bg.seen.max()) <= 1.0 and native.shape == (300, 700) and abs(float(native.mean()) - 0.75) < 1e-6)
+X.park()
+ok("...and parking leaves it to reForge", type(X._model).__name__ == "_NativeV2")
+X._native_v2_loader, X._comfy_file = real_native, real_file
+X.unload()
+
 print()
 print("ALL PASS" if not fails else f"{len(fails)} FAILURES: " + ", ".join(fails))
 sys.exit(1 if fails else 0)

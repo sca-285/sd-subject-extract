@@ -14,7 +14,7 @@ The background fill is a smooth continuation of the surroundings, not generative
 
 ## Install
 
-Copy this folder into `extensions/sd-subject-extract/` and restart the WebUI. The included installer handles the required Python packages when they are missing. BiRefNet weights are downloaded from Hugging Face on first use.
+Copy this folder into `extensions/sd-subject-extract/` and restart the WebUI. The included installer handles the required Python packages when they are missing. BiRefNet weights are downloaded from Hugging Face on first use. torch 2.16 works too, also where the WebUI ships a `timm` older than 1.0.25.
 
 ## Use it
 
@@ -42,6 +42,18 @@ The saved files can retain the source image's generation parameters as PNG text 
 | **BiRefNet matting (soft hair / fur)** | Try for softer boundaries such as hair or fur. |
 | **BiRefNet HR (2048, large images)** | Higher-resolution input for detailed or large images; uses more resources. |
 | **BiRefNet lite (fast, less VRAM)** | A lighter option when speed or memory matters more. |
+| **BiRefNet V2 (general, fine hair / thin detail)** | Newer model with a DINOv3 backbone. Keeps more fine detail such as whiskers, wires and stray hair. 625 MB download. |
+| **BiRefNet V2 HR photo (main subject of large photos)** | V2 trained to pick the main subject of high-resolution photos. 625 MB download. |
+| **BiRefNet V2 lite (fast, less VRAM)** | Small V2 model, 71 MB download. |
+
+### BiRefNet V2
+
+- **reForge** (with its built-in ComfyUI backend) runs V2 with its own loader. Subject Extract uses the [Comfy-Org single files](https://huggingface.co/Comfy-Org/BiRefNet-v2) from `models/background_removal`, and downloads the file there on first use. You can also put the files there yourself.
+- **Forge Neo and other WebUIs** load the [ZhengPeng7](https://huggingface.co/ZhengPeng7/BiRefNet-V2-DIS5K) repositories through `transformers` (4.49 or newer). V2 needs `timm` 1.0.23 or newer, so the installer updates `timm` when it is older.
+- V2 runs in bfloat16 on GPUs that support it and in float32 otherwise, never in float16.
+- V2 may treat objects the subject holds or touches as part of the subject. If you need a tighter cut, try V1 or **Largest object only**.
+
+**Licence:** the BiRefNet-V2 code and weights are MIT, but the weights are built on Meta's DINOv3 backbone, so using them also falls under the [DINOv3 License](https://ai.meta.com/resources/models-and-libraries/dinov3-license). It allows commercial use. It forbids military, weapons, nuclear and espionage uses and anything under ITAR or sanctions, and you must credit DINOv3 if you publish research made with it. The V1 models are MIT only.
 
 The model is kept in system RAM between runs. The available models trade speed, memory use and edge detail, so check the cutout at its intended output size.
 

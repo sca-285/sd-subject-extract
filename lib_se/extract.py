@@ -15,13 +15,23 @@ import torch.nn.functional as F
 from PIL import Image
 
 MODELS = {
-    # name shown in the UI: (Hugging Face repo, input size)
-    "BiRefNet (general, best)": ("ZhengPeng7/BiRefNet", 1024),
-    "BiRefNet matting (soft hair / fur)": ("ZhengPeng7/BiRefNet-matting", 1024),
-    "BiRefNet HR (2048, large images)": ("ZhengPeng7/BiRefNet_HR", 2048),
-    "BiRefNet lite (fast, less VRAM)": ("ZhengPeng7/BiRefNet_lite", 1024),
+    # name shown in the UI: (Hugging Face repo, input size, ComfyUI single file or None)
+    "BiRefNet (general, best)": ("ZhengPeng7/BiRefNet", 1024, None),
+    "BiRefNet matting (soft hair / fur)": ("ZhengPeng7/BiRefNet-matting", 1024, None),
+    "BiRefNet HR (2048, large images)": ("ZhengPeng7/BiRefNet_HR", 2048, None),
+    "BiRefNet lite (fast, less VRAM)": ("ZhengPeng7/BiRefNet_lite", 1024, None),
+    # BiRefNet-V2: DINOv3 backbone. On reForge its own loader runs the Comfy-Org
+    # single files; elsewhere the Hugging Face repos run through transformers.
+    "BiRefNet V2 (general, fine hair / thin detail)": (
+        "ZhengPeng7/BiRefNet-V2-DIS5K", 1024, "birefnet_v2_dis5k_bf16.safetensors"),
+    "BiRefNet V2 HR photo (main subject of large photos)": (
+        "ZhengPeng7/BiRefNet-V2-HRSOD", 1024, "birefnet_v2_hrsod_bf16.safetensors"),
+    "BiRefNet V2 lite (fast, less VRAM)": (
+        "ZhengPeng7/BiRefNet-V2_lite-DIS5K", 1024, "birefnet_v2_lite_dis5k_bf16.safetensors"),
 }
 DEFAULT_MODEL = "BiRefNet (general, best)"
+COMFY_REPO = "Comfy-Org/BiRefNet-v2"
+COMFY_FOLDER = "background_removal"   # inside the WebUI's models folder, as reForge and ComfyUI use it
 
 _MEAN = (0.485, 0.456, 0.406)
 _STD = (0.229, 0.224, 0.225)
@@ -32,24 +42,123 @@ _model_name = None
 
 # ------------------------------------------------------------------ model
 
+def is_v2(name):
+    return MODELS.get(name, MODELS[DEFAULT_MODEL])[2] is not None
+
+
+def _jit_interface_shim():
+    """torch 2.16 removed torch.jit.interface; timm before 1.0.25 still uses it as a
+    decorator when it is imported (timm/models/hrnet.py), so BiRefNet fails to load.
+    Outside TorchScript the decorator did nothing, so give it back as a no-op."""
+    jit = getattr(torch, "jit", None)
+    if jit is not None and not hasattr(jit, "interface"):
+        jit.interface = lambda obj: obj
+
+
+def _dtype(name, device):
+    """V1 runs in float16 on CUDA. V2 refuses float16 (some activations overflow it):
+    bfloat16 where the GPU has it, else float32."""
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return torch.float32
+    if not is_v2(name):
+        return torch.float16
+    try:
+        return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float32
+    except Exception:
+        return torch.float32
+
+
+def _native_v2_loader():
+    """reForge's own BiRefNet-V2 loader (vendored ComfyUI), or None on other WebUIs."""
+    try:
+        import comfy.bg_removal_model as bgm
+        import comfy.background_removal.birefnet_v2  # noqa: F401
+    except Exception:
+        return None
+    return bgm
+
+
+def _models_dir():
+    try:
+        from modules.paths_internal import models_path
+        return models_path
+    except Exception:
+        return None
+
+
+def _comfy_file(filename):
+    """The Comfy-Org single file: models/background_removal/<file> if it is there, else downloaded there."""
+    root = _models_dir()
+    import os
+    if root:
+        local = os.path.join(root, COMFY_FOLDER, filename)
+        if os.path.isfile(local):
+            return local
+    from huggingface_hub import hf_hub_download
+    kwargs = {"local_dir": root} if root else {}
+    return hf_hub_download(COMFY_REPO, f"{COMFY_FOLDER}/{filename}", **kwargs)
+
+
+class _NativeV2:
+    """reForge's BackgroundRemovalModel, behind the same call as the transformers models.
+    reForge's model management moves it to the GPU and back; its own dtype is bfloat16 or float32."""
+    native = True
+
+    def __init__(self, bg_model):
+        self.bg = bg_model
+
+    def mask(self, image: Image.Image):
+        rgb = np.asarray(image.convert("RGB"), np.float32) / 255.0
+        out = self.bg.encode_image(torch.from_numpy(rgb)[None])   # (1, H, W), 0..1, at the image's size
+        return out[0].float().clamp(0, 1).cpu().numpy()
+
+
+def _check_timm_for_v2():
+    try:
+        import timm
+        from packaging.version import Version
+        if Version(timm.__version__) < Version("1.0.23"):
+            raise RuntimeError(
+                f"BiRefNet V2 needs timm 1.0.23 or newer (this WebUI has {timm.__version__}). "
+                "Restart the WebUI so Subject Extract can update it, or pick a V1 model.")
+    except ImportError:
+        pass
+
+
 def _load(name, device):
     """The model for `name`, on `device`. Loaded once, then reused."""
     global _model, _model_name
-    repo, _ = MODELS.get(name, MODELS[DEFAULT_MODEL])
+    repo, _, comfy_file = MODELS.get(name, MODELS[DEFAULT_MODEL])
+    _jit_interface_shim()
+    native = _native_v2_loader() if comfy_file else None
     if _model is None or _model_name != name:
-        from transformers import AutoModelForImageSegmentation
-        print(f"[Subject Extract] Loading {repo} (downloaded on first use)...")
         _model = None
-        m = AutoModelForImageSegmentation.from_pretrained(repo, trust_remote_code=True)
-        _model, _model_name = m.eval(), name
-    dtype = torch.float16 if torch.device(device).type == "cuda" else torch.float32
+        if native is not None:
+            path = _comfy_file(comfy_file)
+            print(f"[Subject Extract] Loading {path} with the WebUI's BiRefNet-V2 loader...")
+            bg = native.load(path)
+            if bg is None:
+                raise RuntimeError(f"{path} is not a BiRefNet model file.")
+            _model, _model_name = _NativeV2(bg), name
+        else:
+            if comfy_file:
+                _check_timm_for_v2()
+            from transformers import AutoModelForImageSegmentation
+            print(f"[Subject Extract] Loading {repo} (downloaded on first use)...")
+            m = AutoModelForImageSegmentation.from_pretrained(repo, trust_remote_code=True)
+            _model, _model_name = m.eval(), name
+    if getattr(_model, "native", False):
+        return _model, None
+    dtype = _dtype(name, device)
     _model.to(device=device, dtype=dtype)
     return _model, dtype
 
 
 def park():
-    """Move the model to system RAM between jobs (instead of re-reading it)."""
-    if _model is not None:
+    """Move the model to system RAM between jobs (instead of re-reading it).
+    reForge's own loader does this itself."""
+    if _model is not None and not getattr(_model, "native", False):
         _model.to("cpu", dtype=torch.float32)
 
 
@@ -64,11 +173,13 @@ def predict_mask(image: Image.Image, model_name=DEFAULT_MODEL, device="cpu", mod
 
     `model` lets tests pass a stand-in; normally the named BiRefNet is used.
     """
-    _, size = MODELS.get(model_name, MODELS[DEFAULT_MODEL])
+    _, size, _ = MODELS.get(model_name, MODELS[DEFAULT_MODEL])
     if model is None:
         model, dtype = _load(model_name, device)
     else:
         dtype = torch.float32
+    if getattr(model, "native", False):
+        return model.mask(image)
     rgb = np.asarray(image.convert("RGB").resize((size, size), Image.BILINEAR), np.float32) / 255.0
     x = torch.from_numpy(rgb).permute(2, 0, 1)[None]
     x = (x - torch.tensor(_MEAN).view(1, 3, 1, 1)) / torch.tensor(_STD).view(1, 3, 1, 1)

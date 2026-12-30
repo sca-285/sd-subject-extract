@@ -87,7 +87,8 @@ def options_ui(prefix):
     One per line, nothing collapsed."""
     model = gr.Dropdown(label="Model", choices=list(X.MODELS), value=X.DEFAULT_MODEL,
                         elem_id=f"{prefix}_model",
-                        info="General = best all-round, matting = finer hair, HR = large images, lite = fastest.")
+                        info="General = best all-round, matting = finer hair, HR = large images, lite = fastest. "
+                             "V2 = newer, sharper on hair and thin parts, larger download.")
     wanted = gr.CheckboxGroup(label="Outputs", choices=list(X.OUTPUTS), value=list(X.OUTPUTS),
                               elem_id=f"{prefix}_outputs")
     hard = gr.Checkbox(label="Hard edge", value=False, elem_id=f"{prefix}_hard",
